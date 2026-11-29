@@ -269,8 +269,16 @@ def receipt_path(root: str, dest: str) -> Path:
     return config_dir() / RECEIPTS_DIR / f"{key}.json"
 
 
-def write_receipt(root: str, branch: str, dest: str, made: DirIdentity, *, now: float) -> None:
+def write_receipt(
+    root: str, branch: str, dest: str, made: DirIdentity, *, now: float, branch_tip: str = ""
+) -> None:
     """Record that this route's failed create left ``dest`` behind.
+
+    ``branch_tip`` is the commit ``refs/heads/<branch>`` names as the cleanup
+    leaves it: "" when the cleanup deleted the branch it had claimed, the kept
+    branch's tip when the branch was the caller's to keep (the Slack channel's
+    own). The retry reclaims a REGISTERED leftover only while the ref still names
+    that commit: a different one means a commit was made in the tree since.
 
     On Windows a file in the new tree held open without delete sharing (a scanner,
     the search indexer) refuses the delete and its retry, so the tree stays while
@@ -329,6 +337,7 @@ def write_receipt(root: str, branch: str, dest: str, made: DirIdentity, *, now: 
         "st_birthtime": made[2],
         "written_at": now,
         "entries": entries,
+        "branch_tip": branch_tip,
     }
     try:
         path = receipt_path(root, dest)
@@ -374,6 +383,17 @@ def recorded_rows(root: str, dest: str) -> Rows | None:
             return None
         return {row[0]: row for row in entries}
     except (ValueError, TypeError, KeyError):
+        return None
+
+
+def recorded_branch_tip(root: str, dest: str) -> str | None:
+    """The ``branch_tip`` the receipt for ``dest`` recorded ("" for a deleted
+    branch), or None when there is no receipt or it cannot be read."""
+    try:
+        data = json.loads(receipt_path(root, dest).read_text(encoding="utf-8"))
+        tip = data.get("branch_tip", "")
+        return tip if isinstance(tip, str) else None
+    except (OSError, ValueError, AttributeError):
         return None
 
 

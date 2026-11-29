@@ -410,6 +410,50 @@ class TestRetryAfterAHeldFile:
         assert os.path.isfile(os.path.join(env.dest, "a.txt"))
         assert not _receipt(env).exists()
 
+    def test_a_kept_branch_leftover_is_reclaimed_while_its_tip_is_the_recorded_one(
+        self, env, monkeypatch
+    ):
+        """The Slack channel's branch is kept (`claimed=False`), so its ref resolves
+        after the cleanup too; the receipt records that tip, and the retry reclaims
+        while the ref still names it, instead of handing the half-built tree out."""
+        monkeypatch.setattr(wt, "_resolve_commit", lambda r, ref: "feedbeef")
+        env.held = True
+        os.mkdir(env.dest)
+        made = lo.dir_identity(env.dest)
+        with open(os.path.join(env.dest, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        env.holder.hold()
+        wt._cleanup_partial(env.root, env.dest, BRANCH, claimed=False, created=True, made=made)
+        data = json.loads(_receipt(env).read_text(encoding="utf-8"))
+        assert data["branch_tip"] == "feedbeef"
+        env.registered[wt._norm_path(env.dest)] = BRANCH
+        monkeypatch.setattr(wt, "_worktree_in_use", lambda *a: pytest.fail("reuse path taken"))
+        payload, status = wt._create_worktree_sync(env.root, BRANCH)
+        assert (status, payload["code"]) == (409, "worktree_leftover")
+        env.holder.release()
+        env.held = False
+        payload, status = wt._create_worktree_sync(env.root, BRANCH)
+        assert status == 400, payload  # the canned add; the leftover went first
+        assert not _receipt(env).exists()
+
+    def test_a_kept_branch_leftover_with_a_new_commit_is_judged_for_reuse(self, env, monkeypatch):
+        monkeypatch.setattr(wt, "_resolve_commit", lambda r, ref: "feedbeef")
+        os.mkdir(env.dest)
+        made = lo.dir_identity(env.dest)
+        with open(os.path.join(env.dest, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        env.holder.hold()
+        wt._cleanup_partial(env.root, env.dest, BRANCH, claimed=False, created=True, made=made)
+        env.holder.release()
+        env.registered[wt._norm_path(env.dest)] = BRANCH
+        monkeypatch.setattr(wt, "_resolve_commit", lambda r, ref: "0ddba11")  # a commit since
+        monkeypatch.setattr(wt, "_worktree_in_use", lambda *a: "it has uncommitted changes")
+        payload, status = wt._create_worktree_sync(env.root, BRANCH)
+        assert status == 409 and payload.get("code") not in ("worktree_leftover", None)
+        # Nothing of the tree was removed by the retry: the held entry is as the
+        # cleanup left it (the cleanup's own refused removal took `a.txt`).
+        assert os.path.isfile(os.path.join(env.holder.dir, "keep.txt"))
+
     def test_a_registered_leftover_whose_branch_exists_again_is_not_reclaimed(
         self, env, monkeypatch
     ):

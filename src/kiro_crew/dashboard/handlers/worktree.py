@@ -915,6 +915,7 @@ def _cleanup_partial(
     answer is also what a transient listing failure looks like, and a wrong read
     would recursively delete a directory belonging to something else.
     """
+    record_leftover = False
     if created:
         registered = _worktree_branches(root)
         foreign = registered is not None and registered.get(_norm_path(dest), branch) != branch
@@ -926,7 +927,9 @@ def _cleanup_partial(
                 logger.warning(
                     "worktree cleanup could not remove the new worktree for branch %s", branch
                 )
-                leftovers.write_receipt(root, branch, dest, made, now=time.time())
+                # Written once the branch step below has run, so the receipt
+                # records the branch tip the cleanup leaves.
+                record_leftover = True
             elif outcome == "foreign":
                 logger.warning(
                     "worktree cleanup left %s alone: the directory there is not the one "
@@ -988,6 +991,16 @@ def _cleanup_partial(
                     branch,
                     root,
                 )
+    if record_leftover:
+        assert made is not None
+        leftovers.write_receipt(
+            root,
+            branch,
+            dest,
+            made,
+            now=time.time(),
+            branch_tip=_resolve_commit(root, f"refs/heads/{branch}"),
+        )
 
 
 _IN_USE_UNVERIFIED = "git could not confirm it is unused"
@@ -1100,17 +1113,20 @@ def _create_worktree_sync(root: str, branch: str) -> tuple[dict, int]:
     # the tree is judged as any registered worktree is. Unlike the unregistered
     # leftover, a registered one is a working worktree someone could have taken
     # up since the failed create, and the receipt's identity cannot see work
-    # done inside the directory. A branch ref that exists again (the cleanup
-    # deleted it, so a commit in the tree or a hand recreated it) sends the tree
-    # to the ordinary reuse judgement instead; a tree that is not as the failed
-    # create left it is refused by `_reclaim` itself ("touched"), never judged
-    # for reuse, since a half-built tree is not a worktree to hand anyone.
+    # done inside the directory. A branch ref that does not name the commit the
+    # receipt recorded (none, when the cleanup deleted the branch it claimed; the
+    # kept branch's tip for a Slack channel's own branch) means a commit was made
+    # in the tree or by hand, and sends the tree to the ordinary reuse judgement
+    # instead; a tree that is not as the failed create left it is refused by
+    # `_reclaim` itself ("touched"), never judged for reuse, since a half-built
+    # tree is not a worktree to hand anyone.
     if os.path.lexists(dest):
         reclaimed = False
         if (
             registered.get(_norm_path(dest)) == branch
             and leftovers.has_receipt(root, dest)
-            and not _resolve_commit(root, f"refs/heads/{branch}")
+            and _resolve_commit(root, f"refs/heads/{branch}")
+            == (leftovers.recorded_branch_tip(root, dest) or "")
         ):
             outcome, answer = _reclaim(root, branch, dest)
             if outcome in ("held", "touched", "foreign"):
