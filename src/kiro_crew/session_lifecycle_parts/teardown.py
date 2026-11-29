@@ -120,6 +120,21 @@ def _turn_in_flight(session: Any, *, refuse_only_on_active_turn: bool = False) -
     return bool(has_active_turn()) if callable(has_active_turn) else True
 
 
+def _unused_start(session: _SessionEntry | None, constants: Any) -> bool:
+    """Whether *session* is a start no turn ever prompted (*constants*: the deps').
+
+    True while the popped session still holds its fresh first-turn observation
+    (``FirstTurnState.FRESH``): an eager prewarm, above all. Its native session
+    holds no turn, so its resume pointer can only cost the successor a
+    ``session/load`` of an empty session, which a harness that restores it answers
+    ``resumed=True`` -- the first turn is then assembled as a slim resume, without
+    the agent prompt (#44615). The one predicate :func:`reset`,
+    :func:`remove` and :func:`remove_if_unclaimed` drop the sid on; a session a
+    turn claimed, or one resumed with a conversation, keeps its sid.
+    """
+    return session is not None and session.first_turn is constants.first_turn_fresh
+
+
 async def reset(
     self: SessionLifecycleService,
     key: str,
@@ -248,10 +263,7 @@ async def reset(
         session = owner._sessions.pop(key, None)
         drop_sid = session is not None and (
             clear_conversation
-            or (
-                forget_unused_start
-                and session.first_turn is self._deps.constants().first_turn_fresh
-            )
+            or (forget_unused_start and _unused_start(session, self._deps.constants()))
         )
         # Snapshotted in the SAME lock hold as the pop, and only when the caller says
         # the conversation is ending: every await below is a window a cold start can
@@ -533,13 +545,22 @@ def _release_turn_ceiling(self: SessionLifecycleService, folded: str, requested:
         ceiling.reset(requested)
 
 
-async def remove(self: SessionLifecycleService, key: str) -> None:
-    """Shut down a session while preserving its session-map entry."""
+async def remove(
+    self: SessionLifecycleService, key: str, *, forget_unused_start: bool = False
+) -> None:
+    """Shut down a session while preserving its session-map entry.
+
+    ``forget_unused_start=True`` drops the resume sid too, under :func:`reset`'s
+    rule (:func:`_unused_start`). The eager spawn passes it when it tears down a
+    prewarm whose slot vanished or whose bindings moved during the handshake (a
+    model pick landing while the start was in flight, #44615).
+    """
     owner = self._owner
     requested_key = key
     key = owner._fold_key(key)
     async with owner._lock:
         session = owner._sessions.pop(key, None)
+        drop_sid = forget_unused_start and _unused_start(session, self._deps.constants())
         # Snapshot the runs this key owns in the SAME lock hold as the pop: every
         # await below is a window a cold start can register a successor under
         # this key in, and a selection made after one would name the
@@ -562,6 +583,11 @@ async def remove(self: SessionLifecycleService, key: str) -> None:
             # Same tick as the pop: see reset for why recording after the
             # teardown awaits would consume a successor's start.
             await record_session_ended(key, end_reason=END_REASON_REMOVED)
+    if drop_sid:
+        # Same argument as ``reset``: the end record awaited while this coroutine
+        # held ``owner._lock``, and releasing an ``asyncio.Lock`` wakes its waiter
+        # without yielding, so no successor sid can have been mapped before this.
+        owner._session_map.clear_sid(key)
     # OUTSIDE the ``if session`` guard, because a live provider is not what makes this
     # a parent end. A reset pops the session and keeps the conversation, so the tab
     # close that follows arrives with ``session is None`` while the children are still
@@ -616,6 +642,7 @@ async def remove_if_unclaimed(self: SessionLifecycleService, key: str) -> bool:
             return False
         fence = self._open_teardown_fence(key)
     committed = False
+    drop_sid = False
     try:
         if handler is not None:
             try:
@@ -643,6 +670,10 @@ async def remove_if_unclaimed(self: SessionLifecycleService, key: str) -> bool:
                     return False
             committed = True
             del owner._sessions[key]
+            # An unclaimed FRESH prewarm (the population cap's eviction) holds no
+            # turn, so its pointer goes with it, as in ``reset`` and ``remove``; an
+            # unclaimed RESUMED prefetch (the TTL teardown) keeps its conversation.
+            drop_sid = _unused_start(session, self._deps.constants())
             # Select the runs this key owns in the SAME lock hold as the pop: every
             # await below is a window a cold start can register a successor under
             # this key in, and a selection made after one would name the
@@ -670,6 +701,9 @@ async def remove_if_unclaimed(self: SessionLifecycleService, key: str) -> bool:
         # tentative fence has no consumer; a commit promoted it instead.
         if not committed and handler is not None and fence is not None:
             handler.release_teardown_fence(key, fence)
+    if drop_sid:
+        # Same argument as ``reset``; the ``finally`` above yields nothing either.
+        owner._session_map.clear_sid(key)
     await asyncio.to_thread(self._deps.get_unlink_session_queue(), session)
     try:
         await session.provider.shutdown()

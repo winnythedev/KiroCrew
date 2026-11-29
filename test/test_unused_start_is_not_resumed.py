@@ -8,6 +8,14 @@ Two costs a switch on an unused chat paid before its first reply:
   tried a ``session/load`` of a session with no turn in it, which the load
   refuses, before starting fresh. ``reset(forget_unused_start=True)`` drops that
   pointer, and only for a session still holding its fresh first-turn observation.
+  The same switch landing while the prewarm's handshake was still in flight reached
+  neither that reset nor that refusal: the eager spawn itself removed the
+  mismatched prewarm (``remove``), the pointer stayed, and the first turn's
+  ``session/load`` of the empty session was HONOURED by a harness that restores
+  it, so the turn ran as a slim resume without the agent prompt (#44615, a
+  headless chat started with ``--model``). ``remove(forget_unused_start=True)``
+  and the population cap's ``remove_if_unclaimed`` drop the pointer under the
+  same rule.
 * A KAS process spawned for a tool-less agent has MCP switched off, so no server
   can report; the post-``set_mode`` drain still held for a first report until its
   ceiling. It now passes no ceiling for such a process.
@@ -85,6 +93,106 @@ async def test_a_plain_reset_keeps_the_pointer_of_an_unused_start() -> None:
     assert await manager.reset(_KEY, skip_if_busy=True) is True
 
     assert _stored_sid(manager) == "sid-of-the-start"
+
+
+@pytest.mark.asyncio
+async def test_a_removed_start_no_turn_prompted_loses_its_resume_pointer() -> None:
+    """The eager spawn's own teardown of a prewarm whose bindings moved mid-handshake."""
+    manager = _manager_with(FirstTurnState.FRESH)
+
+    await manager.remove(_KEY, forget_unused_start=True)
+
+    assert _KEY not in manager._sessions
+    assert _stored_sid(manager) is None
+    assert _KEY not in manager._lifecycle_boundary()._suppress_replay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_turn",
+    [FirstTurnState.NOTHING_ARMED, FirstTurnState.RESUMED],
+    ids=["a-turn-claimed-it", "a-resumed-conversation"],
+)
+async def test_a_removed_session_with_a_conversation_keeps_its_resume_pointer(
+    first_turn: FirstTurnState,
+) -> None:
+    manager = _manager_with(first_turn)
+
+    await manager.remove(_KEY, forget_unused_start=True)
+
+    assert _stored_sid(manager) == "sid-of-the-start"
+
+
+@pytest.mark.asyncio
+async def test_a_plain_remove_keeps_the_pointer_of_an_unused_start() -> None:
+    manager = _manager_with(FirstTurnState.FRESH)
+
+    await manager.remove(_KEY)
+
+    assert _stored_sid(manager) == "sid-of-the-start"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_turn", "kept"),
+    [(FirstTurnState.FRESH, False), (FirstTurnState.RESUMED, True)],
+    ids=["a-fresh-prewarm-the-cap-evicts", "a-resumed-prefetch-the-ttl-ends"],
+)
+async def test_an_unclaimed_removal_keeps_only_a_conversation_pointer(
+    first_turn: FirstTurnState, kept: bool
+) -> None:
+    manager = _manager_with(first_turn)
+
+    assert await manager.remove_if_unclaimed(_KEY) is True
+
+    assert (_stored_sid(manager) == "sid-of-the-start") is kept
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_after_a_removed_prewarm_starts_fresh(tmp_path, monkeypatch) -> None:
+    """The #44615 sequence on a real ``SessionManager``: an eager (speculative)
+    start registers and maps its sid; the eager spawn removes it as mismatched;
+    the real first turn claims and must cold-start, not ``session/load`` the
+    empty session the pointer named."""
+    sid = "sid-of-the-prewarm"
+    sessions_dir = tmp_path / "kiro-sessions"
+    sessions_dir.mkdir()
+    monkeypatch.setattr("kiro_crew.session_map._kiro_sessions_dir", lambda: sessions_dir)
+    (sessions_dir / f"{sid}.json").write_text("{}")
+    (sessions_dir / f"{sid}.jsonl").write_text("x" * 32)
+    monkeypatch.setattr("kiro_crew.providers.acp.AcpProvider", object)
+    loads: list[str] = []
+
+    def factory(*_args: Any, **_kwargs: Any) -> MagicMock:
+        m = _provider()
+        m.start = AsyncMock()
+        m.cwd = str(tmp_path)
+        m.disown_work_dir = MagicMock()
+        m.spawn_identity = ""
+        m._runtime = None
+        m.client = MagicMock()
+        m.client.resumed = False
+        m.client._session_id = sid
+
+        def _set_resume(resume_sid: str) -> None:
+            loads.append(resume_sid)
+            m.client.resumed = True  # a harness that restores the empty session
+
+        m.client.set_resume_session_id = _set_resume
+        return m
+
+    manager = SessionManager(KiroCrewConfig(), provider_factory=factory)
+    _provider_, is_new, resumed = await manager.get_or_create(_KEY, speculative=True)
+    assert (is_new, resumed) == (True, False)
+    assert _stored_sid(manager) == sid
+
+    await manager.remove(_KEY, forget_unused_start=True)
+    provider, is_new, resumed = await manager.get_or_create(_KEY)
+
+    assert loads == [], "the first turn loaded the prewarm's empty native session"
+    assert (is_new, resumed) == (True, False)
+    manager.release(_KEY)
+    await manager.close_all()
 
 
 @pytest.mark.asyncio

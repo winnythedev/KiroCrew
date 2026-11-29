@@ -1138,11 +1138,16 @@ async def _spawn_admitted_prefetch(
     # registered the session, which would leave an orphan that a
     # recreated slot with the same key would silently reuse with THIS
     # slot's (now stale) agent/cwd bindings. Tear it down.
+    #
+    # ``forget_unused_start`` on both teardowns: the prewarm holds no turn, so
+    # its resume pointer goes with it (see ``SessionManager.remove``; #44615 is
+    # a model pick landing while this handshake is in flight, so the switch
+    # handler's own reset finds nothing registered and this is the teardown).
     if state.get_slot(slot.key) is not slot:
         logger.info("Eager spawn: slot %s vanished mid-handshake, removing session", slot.key)
         # Shielded as in _prefetch_ttl: a later slot signal cancels this task, and
         # a cancel after the pop would leak the process holding the session lock.
-        await asyncio.shield(sessions.remove(session_key))
+        await asyncio.shield(sessions.remove(session_key, forget_unused_start=True))
         return
     # Same shape for a binding change: a switch handler's reset ran
     # before registration and found nothing, so the session we just
@@ -1155,7 +1160,7 @@ async def _spawn_admitted_prefetch(
             slot.key,
         )
         # Shielded for the same reason as the vanished-slot removal above.
-        await asyncio.shield(sessions.remove(session_key))
+        await asyncio.shield(sessions.remove(session_key, forget_unused_start=True))
         return
     sessions.release(session_key)
     settle_effort_overlay_clear(slot, _overlay_mark, is_new=is_new, provider=_provider)

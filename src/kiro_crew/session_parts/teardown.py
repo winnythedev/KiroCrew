@@ -140,9 +140,13 @@ async def _fire_recycle_callback(self: SessionManager, key: str, *, reason: str)
     await self._lifecycle_boundary()._fire_recycle_callback(key, reason=reason)
 
 
-async def remove(self: SessionManager, key: str) -> None:
-    """Retire a session while preserving its resumable mapping."""
-    await self._lifecycle_boundary().remove(key)
+async def remove(self: SessionManager, key: str, *, forget_unused_start: bool = False) -> None:
+    """Retire a session while preserving its resumable mapping.
+
+    ``forget_unused_start=True`` drops the resume sid of a start no turn ever
+    prompted (``FirstTurnState.FRESH``), as ``reset`` does; see the lifecycle verb.
+    """
+    await self._lifecycle_boundary().remove(key, forget_unused_start=forget_unused_start)
 
 
 async def retire_kiro_identity_sessions(

@@ -462,25 +462,31 @@ class TestEagerSpawn:
             await _eager_spawn(state, slot)
         assert chat_runner._armed_prefetches == {}
         key = state.sessions.get_or_create.await_args.args[0]
-        state.sessions.remove.assert_awaited_once_with(key)
+        state.sessions.remove.assert_awaited_once_with(key, forget_unused_start=True)
         # The permit is left to ``remove``, which releases it in the hold that pops it.
         state.sessions.release.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_removes_session_when_bindings_change_mid_handshake(self, tmp_path):
+    @pytest.mark.parametrize("moved", ["project", "model"])
+    async def test_removes_session_when_bindings_change_mid_handshake(self, tmp_path, moved):
         """GPT BLOCKING — stale-workspace session. A switch handler (workspace,
         model, reasoning effort) firing mid-handshake resets a key that has
         nothing registered yet, so the reset no-ops; without the bindings
         snapshot the eager task would then register a session with the OLD cwd
-        and the first real turn would run tools in the wrong workspace."""
+        and the first real turn would run tools in the wrong workspace. The
+        model case is the headless CLI's ``--model`` (and the dashboard picker
+        on a new chat) landing in the same window."""
         slot = _ChatSlot("t1")
         slot.project = str(tmp_path / "a")
         state = _mock_state(slot)
         state.sessions.remove = AsyncMock()
 
-        # The workspace switch lands while get_or_create is in flight.
+        # The switch lands while get_or_create is in flight.
         async def _create_then_switch(*a, **kw):
-            slot.project = str(tmp_path / "b")
+            if moved == "project":
+                slot.project = str(tmp_path / "b")
+            else:
+                slot.model = "picked-model"
             return (MagicMock(), True, False)
 
         state.sessions.get_or_create = AsyncMock(side_effect=_create_then_switch)
@@ -488,7 +494,10 @@ class TestEagerSpawn:
             await _eager_spawn(state, slot)
         assert chat_runner._armed_prefetches == {}
         key = state.sessions.get_or_create.await_args.args[0]
-        state.sessions.remove.assert_awaited_once_with(key)
+        # ``forget_unused_start``: the popped prewarm holds no turn, so its resume
+        # pointer goes with it (#44615: a ``--model`` pick landing here left a
+        # pointer the first turn resumed as an empty session).
+        state.sessions.remove.assert_awaited_once_with(key, forget_unused_start=True)
         # The permit is left to ``remove``, which releases it in the hold that pops it.
         state.sessions.release.assert_not_called()
 
