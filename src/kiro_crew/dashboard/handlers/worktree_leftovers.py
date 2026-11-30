@@ -536,6 +536,14 @@ def snapshot_tree(dest: str) -> list[SnapshotRow] | None:
                     if platform_compat.IS_WINDOWS
                     else entry.stat(follow_symlinks=False)
                 )
+            except FileNotFoundError as exc:
+                # Listed a moment ago and gone now: a removed entry is nothing
+                # to record, as a missing row is nothing to protect. Windows
+                # reports other failures under this class too (a name past the
+                # path limit, say); only its own "not found" codes mean gone.
+                if getattr(exc, "winerror", 2) not in (2, 3):
+                    return None
+                continue
             except OSError:
                 return None
             path = os.path.join(rel, entry.name) if rel else entry.name

@@ -909,6 +909,44 @@ class TestRetryAfterAHeldFile:
         assert lo._remove_recorded_by_name(env.dest, rows) == ("gone" if missing else "touched")
         assert os.path.exists(target) is not missing
 
+    def test_an_entry_removed_between_the_listing_and_its_stat_is_not_recorded(
+        self, env, monkeypatch
+    ):
+        """A snapshot lists, then stats each entry; one gone in between is a
+        missing row (nothing to protect), not an unreadable tree."""
+        _leftover(env, held=False)
+        with open(os.path.join(env.dest, "b.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        real_scandir = os.scandir
+
+        class _Vanishing:
+            def __init__(self, entry):
+                self._entry = entry
+
+            def __getattr__(self, name):
+                return getattr(self._entry, name)
+
+            def stat(self, *, follow_symlinks=True):
+                if self._entry.name == "b.txt":
+                    os.unlink(self._entry.path)
+                    raise FileNotFoundError(2, "gone", self._entry.path)
+                return self._entry.stat(follow_symlinks=follow_symlinks)
+
+        class _Listing:
+            def __init__(self, path):
+                self._it = real_scandir(path)
+
+            def __enter__(self):
+                return (_Vanishing(e) for e in self._it)
+
+            def __exit__(self, *exc):
+                self._it.close()
+
+        monkeypatch.setattr(os, "scandir", _Listing)
+        rows = lo.snapshot_tree(env.dest)
+        assert rows is not None and [r[0] for r in rows] == ["a.txt"]
+        assert lo.tree_differs(env.dest, lo.recorded_rows(env.root, env.dest)) is False
+
     def test_the_add_runs_under_the_c_locale(self, env, monkeypatch):
         """The lock git writes for itself is translated with the adding process's
         locale; `_deregister_missing` lifts it by its English word, so the add
